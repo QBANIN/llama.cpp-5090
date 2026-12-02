@@ -26,7 +26,11 @@
 #   MODELS_DIR=<path>      host directory with the GGUF files (default: $HOME/llama-models);
 #                          mounted into the container as /cache
 #   REPEATS=<n>            llama-bench repetitions per test (default: 5)
-#   CUDA_ARCHITECTURES     value passed to the image builds (default: 120a-real)
+#   CUDA_ARCHITECTURES     value passed to the image builds (default: 89;120a-real =
+#                          RTX 4000 ADA sm_89 + RTX 5090 sm_120a in one image)
+#   GPU_INDEX=<i>          pin docker to one host GPU index from 'nvidia-smi -L'
+#                          (default: all GPUs visible; required for a valid measurement
+#                          on dual-GPU hosts — pick the RTX 5090)
 #   IMAGE_TAG=<name>       image name for before/after (default: llama-priv18)
 #   SKIP_Q8=1              skip the optional Q8_0 pp runs
 #   SKIP_LARGE=1           skip the optional 14B model runs
@@ -55,7 +59,11 @@ RESULTS_DIR="${RESULTS_DIR:-$SCRIPT_DIR/results/$(date -u +%Y%m%d-%H%M%S)}"
 STACK_DIR="${STACK_DIR:-.}"
 MODELS_DIR="${MODELS_DIR:-$HOME/llama-models}"
 REPEATS="${REPEATS:-5}"
-CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES:-120a-real}"
+# Dual-arch list: sm_89 SASS for the RTX 4000 ADA + sm_120a SASS for the RTX 5090.
+# On the 5090 the driver picks the native sm_120a SASS, so the measurement
+# semantics are identical to a pure 120a-real build.
+CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES:-89;120a-real}"
+GPU_INDEX="${GPU_INDEX:-}"
 IMAGE_TAG="${IMAGE_TAG:-llama-priv18}"
 
 mkdir -p "$RESULTS_DIR" "$MODELS_DIR"
@@ -116,7 +124,7 @@ capture_env() {
     echo "(plus the original Dockerfile cmake flags: Release, GGML_CUDA=ON, GGML_CUDA_GRAPHS=ON, GGML_CUDA_FA_ALL_QUANTS=ON)"
     echo
     echo "## benchmark settings"
-    echo "REPEATS=$REPEATS MODELS_DIR=$MODELS_DIR IMAGE_TAG=$IMAGE_TAG"
+    echo "REPEATS=$REPEATS MODELS_DIR=$MODELS_DIR IMAGE_TAG=$IMAGE_TAG GPU_INDEX=${GPU_INDEX:-all}"
   } > "$f"
   log "Environment documented in $f"
 }
@@ -151,6 +159,14 @@ preflight() {
     warn "GPU is '$gpu', expected RTX 5090. Sanity ranges in the report apply to the RTX 5090."
   fi
 
+  local gpu_count
+  gpu_count="$(nvidia-smi -L 2>/dev/null | wc -l)"
+  if [[ "$gpu_count" -gt 1 && -z "$GPU_INDEX" ]]; then
+    warn "Multiple GPUs visible on the host:"
+    nvidia-smi -L 2>/dev/null | sed 's/^/    /' >&2 || true
+    warn "Set GPU_INDEX=<index of the RTX 5090> (from 'nvidia-smi -L') so the measurement runs on the 5090, not the other card."
+  fi
+
   local free_gb
   free_gb="$(df -BG --output=avail "$RESULTS_DIR" | tail -1 | tr -dc '0-9')"
   if [[ -n "$free_gb" && "$free_gb" -lt 60 ]]; then
@@ -179,7 +195,13 @@ bench_one() { # $1=tag-suffix $2=phase $3=model_basename $4=pp_list $5=tg_list
   csv="$RESULTS_DIR/${phase}-${model%.gguf}.csv"
   logf="$RESULTS_DIR/${phase}-${model%.gguf}.log"
   log "[$phase] llama-bench ($IMAGE_TAG:$tag): $model  -p $pplist -n $tglist -r $REPEATS"
-  docker run --rm --gpus all \
+  local -a gpus_args
+  if [[ -n "$GPU_INDEX" ]]; then
+    gpus_args=(--gpus "device=$GPU_INDEX")
+  else
+    gpus_args=(--gpus all)
+  fi
+  docker run --rm "${gpus_args[@]}" \
     --entrypoint llama-bench \
     -v "$MODELS_DIR:/cache" \
     "$IMAGE_TAG:$tag" \

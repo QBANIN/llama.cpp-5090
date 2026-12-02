@@ -40,6 +40,11 @@ session, re-resolve its head with
   (base image pull ~10 GB + two build images + ~23 GB of models).
 - Host tooling: python3 (report generation), curl (model downloads).
 - No other GPU workload during the session (check `nvidia-smi` utilization).
+- Dual-GPU host (this machine: RTX 5090 + RTX 4000 ADA): the images are built
+  for both architectures (`89;120a-real`), so each card runs its native code
+  path. The measurement itself must run on the 5090 — pin it with
+  `GPU_INDEX=<idx>` (index from `nvidia-smi -L`); without a pin, `llama-bench`
+  may land on device 0, which on this host could be the ADA.
 
 ## 3. Build (Docker images)
 
@@ -60,13 +65,15 @@ docker build <stack-dir> \
   -t llama-priv18:<phase>
 ```
 
-Mandatory: `120a-real` (native sm_120 code path — SASS-only sm_89 builds run
-on a 5090 only via PTX JIT and are NOT the measurement target) and Release
-(the Dockerfile builds `-DCMAKE_BUILD_TYPE=Release`). Both images carry the
-same other flags (GGML_CUDA=ON, GGML_CUDA_GRAPHS=ON,
-GGML_CUDA_FA_ALL_QUANTS=ON), so the only build difference between BEFORE and
-AFTER is the source revision. `llama-bench` is built and installed into the
-runtime image.
+The default image build uses `CUDA_ARCHITECTURES="89;120a-real"` — a dual-arch
+list giving sm_89 SASS (RTX 4000 ADA) plus sm_120a SASS (RTX 5090). On the
+5090 the driver selects the native sm_120a SASS, so the measurement semantics
+are identical to a pure `120a-real` build; the sm_89 code is simply ignored
+there. (A pure `120a-real` image would NOT run on the RTX 4000 ADA at all —
+SASS is not backward compatible.) Both images carry the same other flags
+(GGML_CUDA=ON, GGML_CUDA_GRAPHS=ON, GGML_CUDA_FA_ALL_QUANTS=ON), so the only
+build difference between BEFORE and AFTER is the source revision.
+`llama-bench` is built and installed into the runtime image.
 
 ## 4. Model matrix
 
@@ -160,7 +167,9 @@ The script emits a `SANITY WARN` for any out-of-range tg row automatically.
 2. Put the updated `Dockerfile` + `.env` (+ unchanged `docker-compose.yml`)
    into the stack directory used for the build.
 3. Run from the repo checkout:
-   `STACK_DIR=<stack-dir> bash bench/rtx5090/bench-rtx5090.sh`
+   On the dual-GPU host, pin the measurement to the 5090 first
+   (`GPU_INDEX=<idx>` from `nvidia-smi -L`), then run:
+   `GPU_INDEX=<idx> STACK_DIR=<stack-dir> bash bench/rtx5090/bench-rtx5090.sh`
    (first run downloads ~23 GB of models and builds both images).
 4. On completion collect: `REPORT.md`, `comparison.csv`, `env.txt`,
    `gpu-snapshots.log` from the printed `RESULTS_DIR`.

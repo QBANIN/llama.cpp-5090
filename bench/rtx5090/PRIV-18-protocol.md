@@ -7,6 +7,11 @@ consumer Blackwell (sm_120)"). The executable suite is
 `bench/rtx5090/bench-rtx5090.sh`; this document defines what it measures,
 why, and how to accept or reject the numbers.
 
+The suite runs through the **Docker stack** (the `Dockerfile` + `.env` +
+`docker-compose.yml` delivered alongside this protocol): the engine is built
+inside `nvidia/cuda:13.1.2-cudnn-devel-ubuntu24.04` containers, so the host
+only needs a recent NVIDIA driver, Docker, and the nvidia-container-toolkit.
+
 ## 1. Measurement points
 
 | Role    | Revision | SHA | Notes |
@@ -14,43 +19,59 @@ why, and how to accept or reject the numbers.
 | BEFORE  | `master` | `870d12d6fee4b76c112edc15fe0eb3c43c752ce9` | upstream sync + MTP PR #11; the baseline for PRIV-13 and the regression reference |
 | AFTER   | PR #12 head | `8beaa0fb469d25417604bcf2141840f34a2e8e27` | branch `agent/cuda-kernel-engineer/50558a9a1694`; master + MMVQ nwarps change |
 
-If PR #12 is force-pushed before the session, re-resolve its head with
+Both images are built from the project fork `QBANIN/llama.cpp-5090` (the
+stack Dockerfile's default repo is the serving fork — the suite overrides it
+with `--build-arg LLAMA_CPP_REPO`). If PR #12 is force-pushed before the
+session, re-resolve its head with
 `gh pr view 12 --repo QBANIN/llama.cpp-5090 --json headRefOid` and pass
 `AFTER_REF=<new-sha>` to the script.
 
-## 2. Machine requirements
+## 2. Machine requirements (Docker path)
 
 - GPU: NVIDIA GeForce RTX 5090, 32 GB GDDR7 (Blackwell, compute capability
   12.0 / sm_120, ~1.8 TB/s DRAM bandwidth).
-- Driver: >= 570 (CUDA 12.8 generation; `nvidia-smi` prints the version).
-- CUDA toolkit: >= 12.8 (`nvcc --version`) — required to compile sm_120a
-  kernels; older toolkits cannot target the 5090 properly.
-- OS: Linux x86_64 (Ubuntu 22.04+ recommended).
-- CPU/RAM: >= 8 cores, >= 32 GB RAM (two sequential Release builds + model loads).
-- Disk: >= 40 GB free (models ~23 GB + two source worktrees + two build trees).
-- Tooling: git, cmake >= 3.16, GCC, curl, python3 (report generation).
+- Host NVIDIA driver: >= 570 (must support sm_120; `nvidia-smi` prints it).
+  The driver requirement is host-side; the CUDA toolkit lives in the image.
+- Docker Engine + nvidia-container-toolkit (`docker run --rm --gpus all ...`
+  must see the GPU).
+- CUDA toolkit: provided by the image base
+  `nvidia/cuda:13.1.2-cudnn-devel-ubuntu24.04` (>= 12.8 requirement met).
+- Host: Linux x86_64, >= 8 cores, >= 32 GB RAM, >= 60 GB free disk
+  (base image pull ~10 GB + two build images + ~23 GB of models).
+- Host tooling: python3 (report generation), curl (model downloads).
 - No other GPU workload during the session (check `nvidia-smi` utilization).
 
-## 3. Build
+## 3. Build (Docker images)
 
-Both revisions are built identically (any flag difference invalidates the
-comparison):
+The updated stack `Dockerfile` honors three build args:
+
+- `LLAMA_CPP_REPO` — engine repo URL (default: the serving fork; the suite
+  passes `https://github.com/QBANIN/llama.cpp-5090.git`),
+- `LLAMA_CPP_REF` — ref checked out after `git clone` (branch/tag/SHA),
+- `CUDA_ARCHITECTURES` — value passed 1:1 to `CMAKE_CUDA_ARCHITECTURES`.
+
+Each phase gets its own image:
 
 ```
-cmake -S <worktree> -B <worktree>/build \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DGGML_CUDA=ON \
-  -DCMAKE_CUDA_ARCHITECTURES=120a-real
-cmake --build <worktree>/build --target llama-bench -j$(nproc)
+docker build <stack-dir> \
+  --build-arg LLAMA_CPP_REPO=https://github.com/QBANIN/llama.cpp-5090.git \
+  --build-arg LLAMA_CPP_REF=<phase-sha> \
+  --build-arg CUDA_ARCHITECTURES=120a-real \
+  -t llama-priv18:<phase>
 ```
 
-Mandatory: `Release` (asserts/off slow the kernels) and
-`CMAKE_CUDA_ARCHITECTURES=120a-real` (native sm_120 code path). Binary:
-`<build>/bin/llama-bench`.
+Mandatory: `120a-real` (native sm_120 code path — SASS-only sm_89 builds run
+on a 5090 only via PTX JIT and are NOT the measurement target) and Release
+(the Dockerfile builds `-DCMAKE_BUILD_TYPE=Release`). Both images carry the
+same other flags (GGML_CUDA=ON, GGML_CUDA_GRAPHS=ON,
+GGML_CUDA_FA_ALL_QUANTS=ON), so the only build difference between BEFORE and
+AFTER is the source revision. `llama-bench` is built and installed into the
+runtime image.
 
 ## 4. Model matrix
 
-All GGUFs are the bartowski uploads on HuggingFace (script downloads them):
+All GGUFs are the bartowski uploads on HuggingFace (script downloads them
+into the host models dir, default `$HOME/llama-models`, mounted as `/cache`):
 
 | Model | File | Size | Tests | Status |
 |-------|------|------|-------|--------|
@@ -68,12 +89,20 @@ measurement artifact, not the kernel change.
 (comma list, `0` = pp only), `-r` repetitions per test, `-o csv` machine
 output. Each CSV row carries `avg_ts` (mean tok/s) and `stddev_ts` across the
 repetitions, plus `build_commit` so every row is traceable to a revision.
+The image's ENTRYPOINT is `llama-server`, so benchmark runs override it:
 
-| Phase / model | Command (binary = `<build>/bin/llama-bench`) |
+```
+docker run --rm --gpus all --entrypoint llama-bench \
+  -v <host-models-dir>:/cache \
+  llama-priv18:<phase> \
+  llama-bench -m /cache/<model> -p <pp-list> -n <tg-list> -r 5 -o csv
+```
+
+| Phase / model | llama-bench args |
 |---|---|
-| 8B Q4_K_M (both phases) | `llama-bench -m <model> -p 512,1024,2048 -n 128,256 -r 5 -o csv` |
-| 8B Q8_0 (both phases)   | `llama-bench -m <model> -p 512,1024 -n 0 -r 5 -o csv` |
-| 14B Q4_K_M (both phases)| `llama-bench -m <model> -p 512 -n 128 -r 5 -o csv` |
+| 8B Q4_K_M (both phases) | `-m /cache/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf -p 512,1024,2048 -n 128,256 -r 5` |
+| 8B Q8_0 (both phases)   | `-m /cache/Meta-Llama-3.1-8B-Instruct-Q8_0.gguf -p 512,1024 -n 0 -r 5` |
+| 14B Q4_K_M (both phases)| `-m /cache/Qwen2.5-14B-Instruct-Q4_K_M.gguf -p 512 -n 128 -r 5` |
 
 Repetition policy: `-r 5` by default. The first repetition doubles as warm-up
 (allocator/CUDA context warm-up); the reported mean then includes it, which
@@ -81,20 +110,20 @@ biases the mean by at most ~20% of one warm-up penalty. If `stddev_ts`
 exceeds ~5% of `avg_ts` for a row, re-run that model with `-r 7` or more.
 
 Run discipline: one quiet window per phase, BEFORE phase fully completed
-before the AFTER phase starts, same `MODELS_DIR` in both phases (the join key
+before the AFTER phase starts, same models dir in both phases (the join key
 includes the model path).
 
 ## 6. Environment documentation (mandatory in every run)
 
-The script writes `env.txt`: `nvidia-smi` (driver, GPU, memory), `nvcc
---version`, `cmake --version`, `uname -a`, CPU model, RAM, the two SHAs under
-test, the exact build flags, and the benchmark settings. It also appends GPU
-snapshots (temperature, power draw, power limit, SM/memory clocks, active
-clock-throttling reasons) to `gpu-snapshots.log` at suite start, after the
-BEFORE phase, and at suite end — this is the evidence for rejecting numbers
-taken under thermal throttling.
+The script writes `env.txt`: host `nvidia-smi` (driver version, GPU, memory),
+Docker version, the image base line from the stack Dockerfile, the two SHAs
+under test, the image build args (repo, ref, CUDA architectures), and the
+benchmark settings. It also appends GPU snapshots (temperature, power draw,
+power limit, SM/memory clocks, active clock-throttling reasons) to
+`gpu-snapshots.log` at suite start, after the BEFORE phase, and at suite end
+— this is the evidence for rejecting numbers taken under thermal throttling.
 
-Optional (root): lock clocks to remove boost variability,
+Optional (root on host): lock clocks to remove boost variability,
 `nvidia-smi -lgc <max_sm>,<max_mem>` (max from `nvidia-smi -q -d CLOCK`),
 reset with `nvidia-smi -rgc`. Not required for acceptance.
 
@@ -110,8 +139,8 @@ A result outside these ranges is NOT accepted; verify in this order:
 1. Clocks and throttling reasons — `nvidia-smi -q -d CLOCK,PERFORMANCE`.
 2. Thermals — temperature.gpu should stay < ~85 °C sustained.
 3. Power limit — not reduced below the card's default TGP (575 W).
-4. Build flags — Release, `CMAKE_CUDA_ARCHITECTURES=120a-real`, CUDA >= 12.8
-   (all recorded in `env.txt`).
+4. Image build args — `CUDA_ARCHITECTURES=120a-real`, CUDA >= 12.8 in the
+   image (all recorded in `env.txt`).
 5. Offload — all layers on GPU (default `llama-bench` behavior).
 
 The script emits a `SANITY WARN` for any out-of-range tg row automatically.
@@ -127,19 +156,19 @@ The script emits a `SANITY WARN` for any out-of-range tg row automatically.
 
 ## 9. Runbook (single session on the 5090 machine)
 
-1. Verify section 2 requirements (`nvidia-smi`, `nvcc --version`).
-2. Ensure the repo is at least as fresh as both SHAs (the script fetches what
-   is missing).
-3. Run: `bash bench/rtx5090/bench-rtx5090.sh`
-   (first run downloads ~23 GB of models).
+1. Verify section 2 requirements (`nvidia-smi`, Docker GPU passthrough).
+2. Put the updated `Dockerfile` + `.env` (+ unchanged `docker-compose.yml`)
+   into the stack directory used for the build.
+3. Run from the repo checkout:
+   `STACK_DIR=<stack-dir> bash bench/rtx5090/bench-rtx5090.sh`
+   (first run downloads ~23 GB of models and builds both images).
 4. On completion collect: `REPORT.md`, `comparison.csv`, `env.txt`,
    `gpu-snapshots.log` from the printed `RESULTS_DIR`.
 5. Post the results to Multica (Polish, two sections) with the BEFORE column
    as the PRIV-13 baseline and the comparison table as the PR #12 proof.
-6. Clean up worktrees if desired:
-   `git worktree remove --force <RESULTS_DIR>/worktrees/before <RESULTS_DIR>/worktrees/after`.
+6. Clean up images when desired: `docker rmi llama-priv18:before llama-priv18:after`.
 
-Estimated wall time on the 5090 machine: downloads network-dependent; two
-Release builds ~15–30 min each (sequential); the benchmark matrix itself is
-short (~15–30 min total, the 8B Q4_K_M tests take seconds to low minutes per
-repetition).
+Estimated wall time on the 5090 machine: model downloads network-dependent;
+two Release builds ~15–30 min each (sequential, first one also pulls the
+~10 GB base image); the benchmark matrix itself is short (~15–30 min total,
+the 8B Q4_K_M tests take seconds to low minutes per repetition).

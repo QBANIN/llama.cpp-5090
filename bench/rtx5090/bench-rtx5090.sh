@@ -1,35 +1,49 @@
 #!/usr/bin/env bash
-# PRIV-18 — RTX 5090 measurement suite for the QBANIN/llama.cpp-5090 fork.
+# PRIV-18 — RTX 5090 measurement suite (Docker-stack edition).
 #
-# Measures the full pp/tg benchmark matrix on an NVIDIA GeForce RTX 5090
-# (Blackwell, sm_120) against two revisions and produces before/after tables
-# (Markdown + CSV):
+# Measures the pp/tg benchmark matrix on an NVIDIA GeForce RTX 5090
+# (Blackwell, sm_120) against two revisions of QBANIN/llama.cpp-5090, built
+# through the user's llama.cpp Docker stack (a directory containing the
+# updated Dockerfile), and produces before/after tables (Markdown + CSV):
 #
 #   BEFORE = master baseline (unblocks PRIV-13)
 #   AFTER  = PR #12 head (MMVQ nwarps tuning on sm_120)
 #
-# Usage (from the repo root or anywhere):
-#   bash bench/rtx5090/bench-rtx5090.sh
+# The stack directory's Dockerfile must honor three build args (see the
+# updated Dockerfile delivered with this suite):
+#   LLAMA_CPP_REPO       engine repo URL
+#   LLAMA_CPP_REF        ref to checkout after clone (branch/tag/SHA)
+#   CUDA_ARCHITECTURES   value passed to CMAKE_CUDA_ARCHITECTURES
+# and must build + install the llama-bench binary into the runtime image.
+#
+# Usage:
+#   STACK_DIR=/path/to/stack-dir bash bench/rtx5090/bench-rtx5090.sh
 #
 # Tunables (environment variables):
-#   BEFORE_REF=<git-ref>   revision for the "before" build (default: master baseline SHA)
-#   AFTER_REF=<git-ref>    revision for the "after" build  (default: PR #12 head SHA)
-#   MODELS_DIR=<path>      where GGUF models live           (default: $HOME/llama-models)
+#   STACK_DIR=<path>       directory containing the Dockerfile (default: ".")
+#   BEFORE_REF=<git-ref>   revision for the "before" image (default: master baseline SHA)
+#   AFTER_REF=<git-ref>    revision for the "after" image  (default: PR #12 head SHA)
+#   MODELS_DIR=<path>      host directory with the GGUF files (default: $HOME/llama-models);
+#                          mounted into the container as /cache
 #   REPEATS=<n>            llama-bench repetitions per test (default: 5)
-#   JOBS=<n>               build parallelism                (default: nproc)
+#   CUDA_ARCHITECTURES     value passed to the image builds (default: 120a-real)
+#   IMAGE_TAG=<name>       image name for before/after (default: llama-priv18)
 #   SKIP_Q8=1              skip the optional Q8_0 pp runs
 #   SKIP_LARGE=1           skip the optional 14B model runs
 #   SKIP_DOWNLOAD=1        models already present in MODELS_DIR
 #   RESULTS_DIR=<path>     output directory (default: <script dir>/results/<timestamp>)
 #
-# Machine requirements (RTX 5090 32 GB, driver >= 570, CUDA toolkit >= 12.8):
-# see PRIV-18-protocol.md, section 2.
+# Host requirements: Linux, NVIDIA driver new enough for sm_120 (>= 570),
+# Docker + nvidia-container-toolkit, python3, curl. The CUDA toolkit ships
+# inside the container image (nvidia/cuda:13.1.2-cudnn-devel-ubuntu24.04).
+# See PRIV-18-protocol.md section 2.
 
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
 # Fixed measurement points (PRIV-18 acceptance criteria)
 # ---------------------------------------------------------------------------
+LLAMA_CPP_REPO="https://github.com/QBANIN/llama.cpp-5090.git"
 BEFORE_REF="${BEFORE_REF:-870d12d6fee4b76c112edc15fe0eb3c43c752ce9}"  # master (upstream sync + MTP PR #11)
 AFTER_REF="${AFTER_REF:-8beaa0fb469d25417604bcf2141840f34a2e8e27}"     # PR #12 head
 
@@ -37,12 +51,12 @@ AFTER_REF="${AFTER_REF:-8beaa0fb469d25417604bcf2141840f34a2e8e27}"     # PR #12 
 # Layout
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 RESULTS_DIR="${RESULTS_DIR:-$SCRIPT_DIR/results/$(date -u +%Y%m%d-%H%M%S)}"
-WORKTREE_DIR="$RESULTS_DIR/worktrees"
+STACK_DIR="${STACK_DIR:-.}"
 MODELS_DIR="${MODELS_DIR:-$HOME/llama-models}"
 REPEATS="${REPEATS:-5}"
-JOBS="${JOBS:-$(nproc)}"
+CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES:-120a-real}"
+IMAGE_TAG="${IMAGE_TAG:-llama-priv18}"
 
 mkdir -p "$RESULTS_DIR" "$MODELS_DIR"
 
@@ -50,7 +64,7 @@ log()  { printf '\n\033[1;36m[priv18]\033[0m %s\n' "$*" >&2; }
 warn() { printf '\n\033[1;33m[priv18] WARN:\033[0m %s\n' "$*" >&2; }
 
 # ---------------------------------------------------------------------------
-# Models (bartowski GGUFs on HuggingFace)
+# Models (bartowski GGUFs on HuggingFace); the host dir is mounted as /cache
 # ---------------------------------------------------------------------------
 HF="https://huggingface.co"
 MODEL_LLM31_8B_Q4_K_M="Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf"   # required, ~4.9 GB
@@ -63,49 +77,46 @@ download_model() { # $1=url $2=dest
     log "Model present, skipping download: $dest"
     return 0
   fi
-  log "Downloading $(basename "$url") (~see HF)"
+  log "Downloading $(basename "$url")"
   curl -fL --retry 3 --retry-delay 10 -o "${dest}.part" "$url"
   mv "${dest}.part" "$dest"
 }
 
 # ---------------------------------------------------------------------------
-# Environment documentation (mandatory per protocol section 7)
+# Environment documentation (mandatory per protocol section 6)
 # ---------------------------------------------------------------------------
 capture_env() {
-  local f="$RESULTS_DIR/env.txt"
+  local f="$RESULTS_DIR/env.txt" base_image
+  base_image="$(grep -m1 '^FROM ' "$STACK_DIR/Dockerfile" 2>/dev/null || echo 'unknown')"
   {
     echo "# PRIV-18 environment capture — $(date -u +%FT%TZ)"
     echo
-    echo "## system"
+    echo "## host system"
     uname -a
-    echo
-    echo "## cpu"
     lscpu 2>/dev/null | grep -Ei 'model name|^CPU\(s\)|thread|socket' || true
-    echo
-    echo "## memory"
     free -h 2>/dev/null || true
     echo
-    echo "## gpu / driver (nvidia-smi)"
+    echo "## GPU / driver (host nvidia-smi — the driver version is the host-side requirement)"
     nvidia-smi || echo "nvidia-smi failed"
     echo
-    echo "## cuda toolkit"
-    nvcc --version || echo "nvcc not found in PATH"
+    echo "## container platform"
+    docker --version || true
+    docker info --format 'server={{.ServerVersion}} image={{.Driver}} cpus={{.NCPU}} ram={{.MemTotal}}' 2>/dev/null || true
     echo
-    echo "## build toolchain"
-    cmake --version | head -1 || true
-    gcc --version | head -1 || true
+    echo "## image base (from $STACK_DIR/Dockerfile)"
+    echo "$base_image"
     echo
-    echo "## revisions under test"
+    echo "## revisions under test (both built from $LLAMA_CPP_REPO)"
     echo "BEFORE_REF=$BEFORE_REF"
-    git -C "$REPO_ROOT" log -1 --format='  before commit: %ci %s' "$BEFORE_REF" 2>/dev/null || echo "  before commit: unknown locally"
     echo "AFTER_REF=$AFTER_REF"
-    git -C "$REPO_ROOT" log -1 --format='  after commit:  %ci %s' "$AFTER_REF" 2>/dev/null || echo "  after commit:  unknown locally"
     echo
-    echo "## build flags"
-    echo "-DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120a-real"
+    echo "## image build args"
+    echo "LLAMA_CPP_REPO=$LLAMA_CPP_REPO"
+    echo "CUDA_ARCHITECTURES=$CUDA_ARCHITECTURES"
+    echo "(plus the original Dockerfile cmake flags: Release, GGML_CUDA=ON, GGML_CUDA_GRAPHS=ON, GGML_CUDA_FA_ALL_QUANTS=ON)"
     echo
     echo "## benchmark settings"
-    echo "REPEATS=$REPEATS JOBS=$JOBS MODELS_DIR=$MODELS_DIR"
+    echo "REPEATS=$REPEATS MODELS_DIR=$MODELS_DIR IMAGE_TAG=$IMAGE_TAG"
   } > "$f"
   log "Environment documented in $f"
 }
@@ -122,11 +133,16 @@ gpu_snapshot() { # $1=label $2=file
 # Preflight
 # ---------------------------------------------------------------------------
 preflight() {
-  command -v nvidia-smi >/dev/null || { echo "[priv18] FATAL: nvidia-smi not found — this suite measures an NVIDIA GPU." >&2; exit 1; }
-  command -v git    >/dev/null || { echo "[priv18] FATAL: git not found." >&2; exit 1; }
-  command -v cmake  >/dev/null || { echo "[priv18] FATAL: cmake not found." >&2; exit 1; }
-  command -v python3 >/dev/null || { echo "[priv18] FATAL: python3 not found (report generation)." >&2; exit 1; }
-  command -v curl   >/dev/null || { echo "[priv18] FATAL: curl not found." >&2; exit 1; }
+  command -v docker    >/dev/null || { echo "[priv18] FATAL: docker not found." >&2; exit 1; }
+  command -v nvidia-smi >/dev/null || { echo "[priv18] FATAL: nvidia-smi not found — host NVIDIA driver missing?" >&2; exit 1; }
+  command -v python3   >/dev/null || { echo "[priv18] FATAL: python3 not found (report generation)." >&2; exit 1; }
+  command -v curl      >/dev/null || { echo "[priv18] FATAL: curl not found." >&2; exit 1; }
+  docker info >/dev/null 2>&1 || { echo "[priv18] FATAL: docker daemon not reachable." >&2; exit 1; }
+
+  if [[ ! -f "$STACK_DIR/Dockerfile" ]]; then
+    echo "[priv18] FATAL: no Dockerfile in STACK_DIR=$STACK_DIR — point STACK_DIR at the directory holding the (updated) Dockerfile." >&2
+    exit 1
+  fi
 
   local gpu
   gpu="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)"
@@ -135,91 +151,56 @@ preflight() {
     warn "GPU is '$gpu', expected RTX 5090. Sanity ranges in the report apply to the RTX 5090."
   fi
 
-  if command -v nvcc >/dev/null; then
-    local ver
-    ver="$(nvcc --version | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
-    log "CUDA toolkit: $ver"
-    if ! python3 -c "import sys; v=tuple(map(int,'$ver'.split('.'))); sys.exit(0 if v >= (12,8) else 1)"; then
-      warn "CUDA toolkit $ver < 12.8 — sm_120a compilation may fail or fall back."
-    fi
-  else
-    warn "nvcc not found in PATH — cmake will fail if the CUDA toolkit is not installed."
-  fi
-
   local free_gb
-  free_gb="$(df -BG --output=avail "$REPO_ROOT" | tail -1 | tr -dc '0-9')"
-  if [[ -n "$free_gb" && "$free_gb" -lt 40 ]]; then
-    warn "Only ${free_gb} GB free on the repo disk; plan ~30 GB (models + 2 worktrees + 2 builds)."
+  free_gb="$(df -BG --output=avail "$RESULTS_DIR" | tail -1 | tr -dc '0-9')"
+  if [[ -n "$free_gb" && "$free_gb" -lt 60 ]]; then
+    warn "Only ${free_gb} GB free; the two images + base image pull + models need ~60 GB."
   fi
 }
 
 # ---------------------------------------------------------------------------
-# Revisions
+# Images
 # ---------------------------------------------------------------------------
-ensure_ref() { # $1=ref $2=label
-  local ref="$1" label="$2"
-  if git -C "$REPO_ROOT" cat-file -e "${ref}^{commit}" 2>/dev/null; then
-    return 0
-  fi
-  log "Fetching $label ref ($ref) from origin..."
-  git -C "$REPO_ROOT" fetch --all --prune --quiet || true
-  if git -C "$REPO_ROOT" cat-file -e "${ref}^{commit}" 2>/dev/null; then
-    return 0
-  fi
-  git -C "$REPO_ROOT" fetch origin "$ref" --quiet || {
-    echo "[priv18] FATAL: cannot resolve $label ref $ref (fetched from origin, not present locally)." >&2
-    exit 1
-  }
+build_image() { # $1=ref $2=tag-suffix
+  log "Building image $IMAGE_TAG:$2  (repo=$LLAMA_CPP_REPO ref=$1 arch=$CUDA_ARCHITECTURES)"
+  docker build "$STACK_DIR" \
+    --build-arg "LLAMA_CPP_REPO=$LLAMA_CPP_REPO" \
+    --build-arg "LLAMA_CPP_REF=$1" \
+    --build-arg "CUDA_ARCHITECTURES=$CUDA_ARCHITECTURES" \
+    -t "$IMAGE_TAG:$2"
 }
 
 # ---------------------------------------------------------------------------
-# Build one revision in its own worktree
+# Benchmarks (llama-bench inside the image; models mounted from $MODELS_DIR as /cache)
 # ---------------------------------------------------------------------------
-build_ref() { # $1=ref $2=label  -> echoes binary path
-  local ref="$1" label="$2"
-  local wt="$WORKTREE_DIR/$label"
-  if [[ -d "$wt" ]]; then
-    git -C "$REPO_ROOT" worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt"
-  fi
-  log "[$label] worktree @ $ref -> $wt"
-  git -C "$REPO_ROOT" worktree add --detach "$wt" "$ref"
-  log "[$label] configuring (Release, GGML_CUDA=ON, CMAKE_CUDA_ARCHITECTURES=120a-real)"
-  cmake -S "$wt" -B "$wt/build" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DGGML_CUDA=ON \
-    -DCMAKE_CUDA_ARCHITECTURES=120a-real
-  log "[$label] building llama-bench (-j$JOBS)"
-  cmake --build "$wt/build" --target llama-bench -j "$JOBS"
-  echo "$wt/build/bin/llama-bench"
-}
-
-# ---------------------------------------------------------------------------
-# Benchmarks
-# ---------------------------------------------------------------------------
-bench_one() { # $1=binary $2=phase $3=model_file $4=pp_list $5=tg_list
-  local bin="$1" phase="$2" model="$3" pplist="$4" tglist="$5"
-  local name csv logf
-  name="$(basename "$model" .gguf)"
-  csv="$RESULTS_DIR/${phase}-${name}.csv"
-  logf="$RESULTS_DIR/${phase}-${name}.log"
-  log "[$phase] llama-bench: $name  -p $pplist -n $tglist -r $REPEATS"
-  "$bin" -m "$model" -p "$pplist" -n "$tglist" -r "$REPEATS" -o csv > "$csv" 2> "$logf" || {
-    warn "llama-bench failed for $name ($phase) — see $logf"
+bench_one() { # $1=tag-suffix $2=phase $3=model_basename $4=pp_list $5=tg_list
+  local tag="$1" phase="$2" model="$3" pplist="$4" tglist="$5"
+  local csv logf
+  csv="$RESULTS_DIR/${phase}-${model%.gguf}.csv"
+  logf="$RESULTS_DIR/${phase}-${model%.gguf}.log"
+  log "[$phase] llama-bench ($IMAGE_TAG:$tag): $model  -p $pplist -n $tglist -r $REPEATS"
+  docker run --rm --gpus all \
+    --entrypoint llama-bench \
+    -v "$MODELS_DIR:/cache" \
+    "$IMAGE_TAG:$tag" \
+    llama-bench -m "/cache/$model" -p "$pplist" -n "$tglist" -r "$REPEATS" -o csv \
+    > "$csv" 2> "$logf" || {
+    warn "llama-bench failed for $model ($phase) — see $logf"
     return 1
   }
 }
 
-run_suite() { # $1=binary $2=phase
-  local bin="$1" phase="$2"
+run_suite() { # $1=tag-suffix $2=phase
+  local tag="$1" phase="$2"
   # Required: Llama-3.1-8B-Instruct Q4_K_M — full matrix (pp512/1024/2048, tg128/256)
-  bench_one "$bin" "$phase" "$MODELS_DIR/$MODEL_LLM31_8B_Q4_K_M" "512,1024,2048" "128,256"
+  bench_one "$tag" "$phase" "$MODEL_LLM31_8B_Q4_K_M" "512,1024,2048" "128,256"
   # Optional: Q8_0 as pp control (PR #12 touches the MMVQ K-quant path, Q8_0 should be ~unchanged)
   if [[ "${SKIP_Q8:-0}" != "1" ]]; then
-    bench_one "$bin" "$phase" "$MODELS_DIR/$MODEL_LLM31_8B_Q8_0" "512,1024" "0" || true
+    bench_one "$tag" "$phase" "$MODEL_LLM31_8B_Q8_0" "512,1024" "0" || true
   fi
   # Optional: larger model that fits in 32 GB
   if [[ "${SKIP_LARGE:-0}" != "1" ]]; then
-    bench_one "$bin" "$phase" "$MODELS_DIR/$MODEL_QWEN14B_Q4_K_M" "512" "128" || true
+    bench_one "$tag" "$phase" "$MODEL_QWEN14B_Q4_K_M" "512" "128" || true
   fi
 }
 
@@ -269,7 +250,7 @@ def short_model(p):
     name = p.rsplit("/", 1)[-1]
     return name[:-5] if name.endswith(".gguf") else name
 
-# --- sanity check (protocol section 8): Q4_K_M 8B tg on RTX 5090 ~ 200-300 tok/s
+# --- sanity check (protocol section 7): Q4_K_M 8B tg on RTX 5090 ~ 200-300 tok/s
 sanity_warnings = []
 for phase_name, rows in (("before", before), ("after", after)):
     for key, r in rows.items():
@@ -279,7 +260,7 @@ for phase_name, rows in (("before", before), ("after", after)):
                 sanity_warnings.append(
                     f"{phase_name}: {short_model(key[0])} {test_label(r)} = {ts:.1f} tok/s — "
                     f"outside expected 200-300 tok/s. Verify clocks/throttling (nvidia-smi -q -d CLOCK,PERFORMANCE), "
-                    f"thermals, power limit, and build flags (Release, sm_120, CUDA >= 12.8) before accepting the run."
+                    f"thermals, power limit, and image build args (120a-real, CUDA >= 12.8) before accepting the run."
                 )
 
 # --- comparison table
@@ -323,7 +304,7 @@ md.append("- Regression rule: any pp or tg drop of more than 2% vs BEFORE is fla
 md.append("")
 md.append("## Environment")
 md.append("")
-md.append("See `env.txt` (driver, CUDA toolkit, CPU, RAM, build flags, both SHAs) and `gpu-snapshots.log` (temp/power/clocks at start and end of each phase).")
+md.append("See `env.txt` (host driver, GPU, container platform, image base, build args, both SHAs) and `gpu-snapshots.log` (temp/power/clocks at start and end of each phase).")
 md.append("")
 
 def phase_table(rows):
@@ -368,16 +349,17 @@ PYEOF
 # Main
 # ---------------------------------------------------------------------------
 main() {
-  log "PRIV-18 RTX 5090 measurement suite"
+  log "PRIV-18 RTX 5090 measurement suite (Docker stack)"
   log "BEFORE=$BEFORE_REF"
   log "AFTER =$AFTER_REF"
+  log "STACK_DIR=$STACK_DIR"
   log "RESULTS_DIR=$RESULTS_DIR"
 
   preflight
   capture_env
   gpu_snapshot "suite start" "$RESULTS_DIR/gpu-snapshots.log"
 
-  log "Downloading models..."
+  log "Downloading models into $MODELS_DIR ..."
   if [[ "${SKIP_DOWNLOAD:-0}" != "1" ]]; then
     download_model "$HF/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF/resolve/main/$MODEL_LLM31_8B_Q4_K_M" "$MODELS_DIR/$MODEL_LLM31_8B_Q4_K_M"
     if [[ "${SKIP_Q8:-0}" != "1" ]]; then
@@ -388,21 +370,14 @@ main() {
     fi
   fi
 
-  ensure_ref "$BEFORE_REF" "BEFORE"
-  ensure_ref "$AFTER_REF" "AFTER"
-
   # ---- Phase 1: BEFORE (baseline) ----
-  local before_bin
-  before_bin="$(build_ref "$BEFORE_REF" "before")"
-  log "BEFORE binary: $before_bin"
-  run_suite "$before_bin" "before"
+  build_image "$BEFORE_REF" "before"
+  run_suite "before" "before"
   gpu_snapshot "after BEFORE phase" "$RESULTS_DIR/gpu-snapshots.log"
 
   # ---- Phase 2: AFTER (PR #12) ----
-  local after_bin
-  after_bin="$(build_ref "$AFTER_REF" "after")"
-  log "AFTER binary: $after_bin"
-  run_suite "$after_bin" "after"
+  build_image "$AFTER_REF" "after"
+  run_suite "after" "after"
   gpu_snapshot "suite end" "$RESULTS_DIR/gpu-snapshots.log"
 
   concat_phase_csv "before"
@@ -413,7 +388,7 @@ main() {
 
   log "Done. Results in: $RESULTS_DIR"
   log "Files: REPORT.md, comparison.csv, before-all.csv, after-all.csv, env.txt, gpu-snapshots.log, per-model CSVs + logs"
-  log "Cleanup when finished: git -C \"$REPO_ROOT\" worktree remove --force \"$WORKTREE_DIR/before\" \"$WORKTREE_DIR/after\" (or keep for re-runs)"
+  log "Images kept for re-runs: $IMAGE_TAG:before, $IMAGE_TAG:after (remove with 'docker rmi' when done)"
 }
 
 main "$@"

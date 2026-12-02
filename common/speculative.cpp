@@ -2053,6 +2053,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // also enable the draft's own h_nextn device buffer so the MTP graph writes output rows there;
                 // the draft loop then D2D-copies the row into a reserved slot of the target buffer for state_row
                 dev_rows_self = llama_set_embeddings_nextn_dev(ctx_dft, true);
+                // the draft rows occupy rows [n_batch_tgt + n_seq, n_batch_tgt + 2*n_seq) of the target buffer,
+                // which reserves 2*n_seq_max slots after the batch rows; fall back when n_seq exceeds them
+                if (dev_rows_self && n_seq > llama_n_seq_max(ctx_tgt)) {
+                    dev_rows_self = false;
+                }
                 if (!dev_rows_self) {
                     SPC_TRC("%s", "- draft h_nextn_dev unavailable, falling back to host rows in the draft loop\n");
                 }
@@ -2163,7 +2168,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             batch.clear();
 
             // pair each token with the tgt embedding shifted right by one position, and
-            // the first token of each sequence with the pending embedding from a previous run
+            // the first token of each sequence with the pending row: the previous run's last
+            // h row, uploaded from the host (pending_h) or D2D-copied above from the current
+            // batch (dev_rows)
             // assumes that the tokens in the batch are sequential for each sequence
             // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
             //                                                       ^--- this is a problem

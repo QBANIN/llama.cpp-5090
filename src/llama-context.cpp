@@ -1659,7 +1659,7 @@ bool llama_context::copy_h_nextn_dev_rows(const llama_context * src, int64_t src
     ggml_context_ptr ctx_v(ggml_init({ n_bytes, nullptr, false }));
     auto * v_src = ggml_new_tensor_1d(ctx_v.get(), GGML_TYPE_F32, n_rows * n_embd);
     auto * v_dst = ggml_new_tensor_1d(ctx_v.get(), GGML_TYPE_F32, n_rows * n_embd);
-    v_src->data   = (void *) ((const char *) src->h_nextn_dev->data + src_row0 * src->h_nextn_dev->nb[1]);
+    v_src->data   = (char *) src->h_nextn_dev->data + src_row0 * src->h_nextn_dev->nb[1];
     v_dst->data   = (void *) ((char *)       h_nextn_dev->data     + dst_row0 * h_nextn_dev->nb[1]);
     v_src->nb[0]  = sizeof(float);
     v_dst->nb[0]  = sizeof(float);

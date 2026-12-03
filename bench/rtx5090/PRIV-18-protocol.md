@@ -50,8 +50,8 @@ session, re-resolve its head with
 
 The updated stack `Dockerfile` honors three build args:
 
-- `LLAMA_CPP_REPO` — engine repo URL (default: the serving fork; the suite
-  passes `https://github.com/QBANIN/llama.cpp-5090.git`),
+- `LLAMA_CPP_REPO` — engine repo URL (default: the project repo itself,
+  `https://github.com/QBANIN/llama.cpp-5090.git`),
 - `LLAMA_CPP_REF` — ref checked out after `git clone` (branch/tag/SHA),
 - `CUDA_ARCHITECTURES` — value passed 1:1 to `CMAKE_CUDA_ARCHITECTURES`.
 

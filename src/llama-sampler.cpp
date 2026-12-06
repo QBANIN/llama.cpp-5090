@@ -3226,7 +3226,7 @@ static void llama_sampler_grammar_backend_apply(
     ggml_tensor * i       = ggml_arange(ctx, 0.0f, (float) n, 1.0f);
     ggml_tensor * w       = ggml_floor(ctx, ggml_div(ctx, i, r.c32));              // word index [0, W)
     ggml_tensor * r32     = ggml_sub(ctx, i, ggml_mul(ctx, w, r.c32));             // bit position [0, 32)
-    ggml_tensor * is_hi   = ggml_clamp(ctx, ggml_sub(ctx, r32, r.c16), 0.0f, 1.0f); // 1.0 iff r32 >= 16
+    ggml_tensor * is_hi   = ggml_floor(ctx, ggml_div(ctx, r32, r.c16));              // 1.0 iff r32 >= 16
     ggml_tensor * shift   = ggml_sub(ctx, r32, ggml_mul(ctx, is_hi, r.c16));        // [0, 16)
 
     ggml_tensor * w_idx = ggml_cast(ctx, w, GGML_TYPE_I32);

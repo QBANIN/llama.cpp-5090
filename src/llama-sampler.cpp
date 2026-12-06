@@ -2996,6 +2996,9 @@ struct llama_sampler_grammar {
     std::vector<std::vector<uint32_t>> row_masks;
     bool row_masks_set = false; // consumed by backend_set_input
 
+    // count of builds whose mask line was auto-printed (the first 64 always print,
+    // so a frozen-mask loop is diagnosable in a plain LLAMA_GRAMMAR_DEVICE=1 run)
+    size_t dbg_printed = 0;
     // scratch for mask computation. must hold finite logits for every token:
     // llama_grammar_apply_impl() only writes -INFINITY for rejected tokens
     std::vector<llama_token_data> mask_scratch;
@@ -3266,14 +3269,14 @@ static void llama_sampler_grammar_backend_set_input(struct llama_sampler * smpl)
 
     const size_t n_masks = sctx->row_masks.size();
 
-    // debug: LLAMA_GRAMMAR_DEBUG=1 prints per row: how many tokens the grammar allows,
+    // debug: the first 64 builds always print; LLAMA_GRAMMAR_DEBUG=1 keeps printing. per row: how many tokens the grammar allows,
     // a fingerprint of the full mask (FNV-1a over the bitmap words) and the ids of the
     // first few allowed tokens. identical n_allowed+hash on every step = frozen mask
     static const bool dbg = [] {
         const char * env = ::getenv("LLAMA_GRAMMAR_DEBUG");
         return env && *env && strcmp(env, "0") != 0;
     }();
-    if (dbg) {
+    if (dbg || sctx->dbg_printed < 64) {
         std::string s;
         for (size_t k = 0; k < sctx->rows.size(); ++k) {
             const auto & words = sctx->row_masks[(k < n_masks) ? k : 0];
@@ -3301,6 +3304,7 @@ static void llama_sampler_grammar_backend_set_input(struct llama_sampler * smpl)
                + " hash=" + std::to_string(h) + " first=[" + first + "] ";
         }
         LLAMA_LOG_INFO("grammar_device: %s\n", s.c_str());
+        ++sctx->dbg_printed;
     }
     for (size_t k = 0; k < sctx->rows.size(); ++k) {
         const auto & words = sctx->row_masks[(k < n_masks) ? k : 0];

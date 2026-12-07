@@ -1544,6 +1544,7 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .trigger_tokens = */           {},
         /* .trigger_patterns = */         {},
         /* .opaque_tokens = */            std::move(opaque_tokens),
+        /* .token_decode_cache = */       nullptr,
     };
 }
 
@@ -1662,6 +1663,7 @@ struct llama_grammar * llama_grammar_init_impl(
         std::move(vec_trigger_tokens),
         std::move(vec_trigger_patterns),
         std::move(opaque_tokens),
+        /* .token_decode_cache = */ nullptr,
     };
 }
 
@@ -1691,6 +1693,18 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
             break;
         }
     }
+    // when no partial UTF-8 sequence is in progress, the decode result for a token depends only on the
+    // token itself, so decode every vocab token once instead of re-decoding (and re-allocating) all
+    // ~250k pieces on every full-vocabulary mask pass
+    const bool use_cached_decodes = grammar.partial_utf8.n_remain == 0;
+    if (use_cached_decodes && !grammar.token_decode_cache) {
+        const uint32_t n_vocab = grammar.vocab->n_tokens();
+        auto cache = std::make_shared<std::vector<std::pair<std::vector<uint32_t>, llama_partial_utf8>>>(n_vocab);
+        for (uint32_t id = 0; id < n_vocab; ++id) {
+            (*cache)[(size_t) id] = llama_grammar_decode_utf8(grammar.vocab->token_to_piece(id), llama_partial_utf8{ 0, 0 });
+        }
+        grammar.token_decode_cache = std::move(cache);
+    }
 
     std::vector<std::pair<std::vector<uint32_t>, llama_partial_utf8>> candidates_decoded;
     candidates_decoded.reserve(cur_p->size);
@@ -1708,6 +1722,9 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
             }
         } else if (piece.empty() || piece[0] == 0) {
             cur_p->data[i].logit = -INFINITY;
+        } else if (use_cached_decodes) {
+            const auto & decoded = (*grammar.token_decode_cache)[(size_t) id];
+            candidates_grammar.push_back({ i, decoded.first.data(), decoded.second, id, llama_grammar_is_opaque(grammar, id) });
         } else {
             candidates_decoded.push_back(llama_grammar_decode_utf8(piece, grammar.partial_utf8));
             candidates_grammar.push_back({ i, candidates_decoded.back().first.data(), candidates_decoded.back().second, id,

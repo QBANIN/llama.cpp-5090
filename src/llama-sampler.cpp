@@ -3411,6 +3411,7 @@ static struct llama_sampler * llama_sampler_init_grammar_impl(
             /* .state_mask_cache = */ {},
             /* .row_masks       = */ {},
             /* .row_masks_set   = */ false,
+            /* .dbg_printed   = */ 0,
             /* .mask_scratch    = */ {},
         };
         if (!ctx->grammar) {
@@ -3427,6 +3428,7 @@ static struct llama_sampler * llama_sampler_init_grammar_impl(
             /* .state_mask_cache = */ {},
             /* .row_masks       = */ {},
             /* .row_masks_set   = */ false,
+            /* .dbg_printed   = */ 0,
             /* .mask_scratch    = */ {},
         };
     }

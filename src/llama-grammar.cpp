@@ -1544,6 +1544,7 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .trigger_tokens = */           {},
         /* .trigger_patterns = */         {},
         /* .opaque_tokens = */            std::move(opaque_tokens),
+        /* .token_decode_cache = */       nullptr,
     };
 }
 
@@ -1662,6 +1663,7 @@ struct llama_grammar * llama_grammar_init_impl(
         std::move(vec_trigger_tokens),
         std::move(vec_trigger_patterns),
         std::move(opaque_tokens),
+        /* .token_decode_cache = */ nullptr,
     };
 }
 

@@ -164,6 +164,12 @@ struct llama_grammar {
 
     // token ids named by token rules, as sorted inclusive ranges. char rules never match these tokens.
     std::vector<std::pair<uint32_t, uint32_t>> opaque_tokens;
+
+    // lazily built decode results of every vocab token (from an empty partial UTF-8 state).
+    // a full-vocabulary mask pass decodes all ~250k pieces; the result depends only on
+    // the token when no partial sequence is in progress, so decode once and reuse it
+    // across passes and across grammar copies (e.g. MTP verify row states).
+    mutable std::shared_ptr<std::vector<std::pair<std::vector<uint32_t>, llama_partial_utf8>>> token_decode_cache;
 };
 
 //

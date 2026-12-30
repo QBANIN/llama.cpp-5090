@@ -3761,7 +3761,7 @@ ggml_cgraph * llama_context::graph_reserve(
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
-    for (auto & res : gf_res_prev) {
+    for (auto & [key, res] : gf_res_prev) {
         res->reset();
     }
     gf_res_prev_active = nullptr;

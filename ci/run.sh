@@ -38,7 +38,7 @@
 # GG_BUILD_OPENVINO=1 GG_BUILD_LOW_PERF=1 GGML_OPENVINO_DEVICE=CPU bash ./ci/run.sh ./tmp/results ./tmp/mnt
 #
 # with HRX support
-# GG_BUILD_HRX=1 HRX_SDK_PATH=/path/to/hrx-sdk bash ./ci/run.sh ./tmp/results ./tmp/mnt
+# GG_BUILD_HRX=1 bash ./ci/run.sh ./tmp/results ./tmp/mnt
 #
 
 if [ -z "$2" ]; then
@@ -104,10 +104,6 @@ fi
 
 if [ ! -z ${GG_BUILD_HRX} ]; then
     CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_HRX=ON"
-
-    if [ ! -z "${HRX_SDK_PATH}" ]; then
-        export CMAKE_PREFIX_PATH="${HRX_SDK_PATH}${CMAKE_PREFIX_PATH:+:${CMAKE_PREFIX_PATH}}"
-    fi
 
     # TODO: HRX has no quantized KV cache yet (SET_ROWS into q8_0)
     # TODO: HRX cannot run the sampling ops of test-backend-sampler yet
@@ -599,16 +595,10 @@ function gg_run_test_backend_ops {
     set -e
 
     local n_jobs=$(nproc)
-    if [ "${n_jobs}" -gt 2 ]; then
-        n_jobs=2
+    if [ "${n_jobs}" -gt 4 ]; then
+        n_jobs=4
     fi
     local args_extra="-j ${n_jobs}"
-
-    # TODO: MoltenVK bug?
-    #       https://github.com/ggml-org/llama.cpp/actions/runs/34611260059/job/103302413736?pr=28740#step:3:5897
-    if [ ! -z "${GG_BUILD_VULKAN}" ] && [ "$(uname -s)" = "Darwin" ]; then
-        args_extra=""
-    fi
 
     # TODO: OpenVINO GPU plugin crashes (CL_OUT_OF_RESOURCES) with 2 concurrent workers on GPU.
     if [ ! -z "${GG_BUILD_OPENVINO}" ] && [ "${GGML_OPENVINO_DEVICE:-}" = "GPU" ]; then
@@ -635,14 +625,23 @@ if [ -z ${GG_BUILD_LOW_PERF} ]; then
     rm -rf ${SRC}/models-mnt
     mnt_models=${MNT}/models
     mkdir -p ${mnt_models}
-    ln -sfn ${mnt_models} ${SRC}/models-mnt
+    if [[ $RUNNER_OS == Windows ]]; then
+        # MSYS2 copies directories for ln -s. A junction keeps the model cache shared.
+        MSYS2_ARG_CONV_EXCL='*' cmd.exe /c mklink /J models-mnt "$(cygpath -w "$mnt_models")" || exit 1
+        # Native Windows Python installs python.exe in the virtual environment.
+        function python3 { python "$@"; }
+        venv_bin=Scripts
+    else
+        ln -sfn ${mnt_models} ${SRC}/models-mnt
+        venv_bin=bin
+    fi
 
     # Create a fresh python3 venv and enter it
     if ! python3 -m venv "$OUT/venv"; then
         echo "Error: Failed to create Python virtual environment at $OUT/venv."
         exit 1
     fi
-    source "$OUT/venv/bin/activate"
+    source "$OUT/venv/$venv_bin/activate" || exit 1
 
     pip install -r ${SRC}/requirements.txt --disable-pip-version-check
     pip install --editable gguf-py --disable-pip-version-check

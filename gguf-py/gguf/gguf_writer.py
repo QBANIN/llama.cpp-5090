@@ -211,6 +211,8 @@ class GGUFWriter:
         total_splits = len(self.fout)
         self.kv_data.extend({} for _ in range(len(self.kv_data), total_splits))
         for i, kv_data in enumerate(self.kv_data):
+            if self.data_alignment != GGUF_DEFAULT_ALIGNMENT:
+                kv_data[Keys.General.ALIGNMENT] = GGUFValue(self.data_alignment, GGUFValueType.UINT32)
             kv_data[Keys.Split.LLM_KV_SPLIT_NO] = GGUFValue(i, GGUFValueType.UINT16)
             kv_data[Keys.Split.LLM_KV_SPLIT_COUNT] = GGUFValue(total_splits, GGUFValueType.UINT16)
             kv_data[Keys.Split.LLM_KV_SPLIT_TENSORS_COUNT] = GGUFValue(total_tensors, GGUFValueType.INT32)
@@ -926,6 +928,9 @@ class GGUFWriter:
     def add_expert_gating_func(self, value: ExpertGatingFuncType) -> None:
         self.add_uint32(Keys.LLM.EXPERT_GATING_FUNC.format(arch=self.arch), value.value)
 
+    def add_router_bias_space(self, value: str) -> None:
+        self.add_string(Keys.LLM.ROUTER_BIAS_SPACE.format(arch=self.arch), value)
+
     def add_swiglu_clamp_exp(self, values: Sequence[float]) -> None:
         self.add_array(Keys.LLM.SWIGLU_CLAMP_EXP.format(arch=self.arch), values)
 
@@ -1334,6 +1339,9 @@ class GGUFWriter:
 
     def add_ssm_conv_kernel(self, value: int) -> None:
         self.add_uint32(Keys.SSM.CONV_KERNEL.format(arch=self.arch), value)
+
+    def add_ssm_decay_min(self, value: float) -> None:
+        self.add_float32(Keys.SSM.DECAY_MIN.format(arch=self.arch), value)
 
     def add_ssm_inner_size(self, value: int) -> None:
         self.add_uint32(Keys.SSM.INNER_SIZE.format(arch=self.arch), value)

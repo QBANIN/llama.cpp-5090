@@ -259,6 +259,7 @@ static constexpr __host__ __device__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_co
     CASE(GGML_TYPE_NVFP4,    64, 1, 2, 6, 4, 0, GGML_CUDA_MMVQ_K_DEFAULT);
     CASE(GGML_TYPE_NVFP4,    64, 1, 2, 7, 4, 0, GGML_CUDA_MMVQ_K_DEFAULT);
     CASE(GGML_TYPE_NVFP4,    64, 1, 2, 8, 4, 0, GGML_CUDA_MMVQ_K_DEFAULT);
+    CASE(GGML_TYPE_NVFP4,  256, 1, 1, 1, 4, 0, GGML_CUDA_MMVQ_K_LARGE);
 
     return ggml_cuda_mmvq_config(GGML_TYPE_COUNT, 128, 1, 1, 1, 1, 0, GGML_CUDA_MMVQ_K_DEFAULT);
 }
